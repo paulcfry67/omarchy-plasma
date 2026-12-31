@@ -9,6 +9,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 - **Copy and paste from the host doesn't reach Wayland apps in the Omarchy session (VMware).** With open-vm-tools, text copied on the host arrives on the guest's X11 (XWayland) clipboard, but Hyprland doesn't pass it on to native Wayland apps such as kitty, so pasting there fails. In the Plasma session it works, because KWin keeps the X11 and Wayland clipboards in sync. This is a Hyprland and open-vm-tools limitation rather than something this installer changes. Workaround in Omarchy: `xclip -o -selection clipboard | wl-copy`.
 
+## [1.4.0] - 2026-12-30
+
+### Added
+
+- **Support for Omarchy's greetd login screen.** Omarchy replaced SDDM with greetd, and its new login screen always starts the Omarchy desktop, with no session menu. On those machines the installer now makes logging in start Plasma. Two small wrappers in `/usr/local/lib/omarchy-plasma` run Omarchy's own login screen with only the session changed, and fall back to the original if Omarchy's files change. An existing auto-login is kept. Machines still on SDDM get the session menu as before.
+
+### Notes
+
+- When Omarchy moves an SDDM machine to greetd, it goes back to the Omarchy desktop at login. Re-run `install.sh` to return to Plasma.
+
 ## [1.3.0] - 2026-11-02
 
 ### Fixed

@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # omarchy-plasma: add a KDE Plasma (Wayland) session alongside Omarchy's Hyprland.
 #
+# On current Omarchy (greetd login screen) the machine always logs in to Plasma.
+# On older Omarchy (SDDM) you pick Plasma or Omarchy from the login screen's menu.
+#
 # Usage:
 #   ./install.sh [options]
 #   curl -fsSL https://raw.githubusercontent.com/paulcfry67/omarchy-plasma/main/install.sh | bash
@@ -19,7 +22,7 @@
 
 set -euo pipefail
 
-VERSION="1.3.0"
+VERSION="1.4.0"
 
 # ---------- defaults ----------
 FULL=0
@@ -34,6 +37,9 @@ LEAN_PKGS=(plasma-desktop konsole dolphin kscreen plasma-nm plasma-pa kde-gtk-co
 FULL_PKGS=(plasma-meta konsole dolphin kitty)
 
 SDDM_OVERRIDE="/etc/sddm.conf.d/zz-local.conf"
+GREETD_CONF="/etc/greetd/config.toml"
+SPLASH_DIR="/usr/share/omarchy/default/splash"   # Omarchy's own login screen
+LIB_DIR="/usr/local/lib/omarchy-plasma"          # our two small wrappers
 KITTY_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/kitty"
 BTOP_CONF="${XDG_CONFIG_HOME:-$HOME/.config}/btop/btop.conf"
 # shellcheck disable=SC2016  # kitty expands this variable, not the shell
@@ -63,13 +69,13 @@ run() {
 
 # Write stdin to a root-owned file (or show it in dry-run mode).
 write_root_file() {
-  local dest="$1" content
+  local dest="$1" mode="${2:-0644}" content
   content="$(cat)"
   if (( DRY_RUN )); then
     printf '  [dry-run] would write %s:\n' "$dest"
     printf '%s\n' "$content" | sed 's/^/      /'
   else
-    printf '%s\n' "$content" | sudo tee "$dest" >/dev/null
+    printf '%s\n' "$content" | sudo install -D -m "$mode" /dev/stdin "$dest"
   fi
 }
 
@@ -109,6 +115,18 @@ else
 fi
 (( DRY_RUN )) && warn "Dry run: nothing will be changed."
 
+# Which login manager starts at boot? Both can be installed, so ask systemd.
+DM="$(basename "$(readlink /etc/systemd/system/display-manager.service || true)" .service)"
+case "$DM" in
+  greetd)
+    if [[ ! -f "$GREETD_CONF" ]] || ! grep -qE "^command = \"($SPLASH_DIR|$LIB_DIR)/greeter" "$GREETD_CONF"; then
+      die "$GREETD_CONF doesn't start Omarchy's login screen, so I don't know how to change it safely."
+    fi
+    ok "Login manager: greetd (will always start Plasma)" ;;
+  sddm) ok "Login manager: SDDM (will show a session menu)" ;;
+  *)    die "Unsupported login manager: ${DM:-none}. This script handles greetd and SDDM." ;;
+esac
+
 # Ask for sudo once up front (reads the password from the terminal even under curl | bash).
 if (( ! DRY_RUN )); then
   # shellcheck disable=SC2024  # redirect is for the password prompt, intended
@@ -144,11 +162,66 @@ else
   did "Packages installed"
 fi
 
-# ---------- 3. SDDM session picker ----------
-step "3/7 Login screen session picker"
-if [[ ! -f /usr/share/wayland-sessions/plasma.desktop ]] && (( ! DRY_RUN )); then
-  die "/usr/share/wayland-sessions/plasma.desktop is missing; the Plasma install didn't complete."
+# ---------- 3. login screen ----------
+# greetd: Omarchy's login screen always starts Omarchy's own session. Rather than
+# keep a copy that goes stale, a wrapper copies Omarchy's current login screen each
+# time it runs and changes only which session it starts.
+setup_greetd() {
+  write_root_file "$LIB_DIR/plasma-session" 0755 <<'EOF'
+#!/bin/bash
+# Installed by omarchy-plasma. The session greetd starts: KDE Plasma (Wayland).
+if [[ ! -x /usr/bin/startplasma-wayland ]]; then
+  # Plasma was removed: start Omarchy rather than fail to log in.
+  exec /usr/share/omarchy/default/splash/login-session
 fi
+export XDG_SESSION_CLASS=user XDG_SESSION_TYPE=wayland
+export XDG_SESSION_DESKTOP=KDE XDG_CURRENT_DESKTOP=KDE DESKTOP_SESSION=plasma
+cmd=(/usr/bin/startplasma-wayland)
+helper=/usr/lib/plasma-dbus-run-session-if-needed
+[[ -x $helper ]] && cmd=("$helper" "${cmd[@]}")
+exec systemd-cat --identifier=plasma-session "${cmd[@]}"
+EOF
+
+  write_root_file "$LIB_DIR/greeter" 0755 <<'EOF'
+#!/bin/bash
+# Installed by omarchy-plasma. Runs Omarchy's own login screen, changed only to
+# start Plasma. If Omarchy's files no longer look as expected, it runs the
+# original login screen, so you can always log in (to the Omarchy desktop).
+stock=/usr/share/omarchy/default/splash
+session=/usr/local/lib/omarchy-plasma/plasma-session
+work=${XDG_RUNTIME_DIR:-/nonexistent}/omarchy-plasma
+
+fallback() {
+  echo "omarchy-plasma: $1; using Omarchy's own login screen" | systemd-cat --identifier=omarchy-plasma
+  exec "$stock/greeter" "${args[@]}"
+}
+# swap FILE OLD NEW: replace a path in one of the copied files, or give up.
+swap() {
+  grep -qF -- "$2" "$1" || fallback "$2 not found in ${1##*/}"
+  sed -i "s|$2|$3|g" "$1" || fallback "could not edit ${1##*/}"
+}
+
+args=("$@")
+[[ -x $session ]] || fallback "$session is missing"
+rm -rf "$work"
+cp -r "$stock" "$work" 2>/dev/null || fallback "could not copy the login screen"
+swap "$work/ui/greeter.qml" "$stock/login-session" "$session"
+swap "$work/greeter.lua" "$stock/ui/greeter.qml" "$work/ui/greeter.qml"
+swap "$work/greeter" "$stock/greeter.lua" "$work/greeter.lua"
+exec /bin/bash "$work/greeter" "$@"
+EOF
+
+  # Point greetd at the wrappers. An existing auto-login stays, but starts Plasma.
+  run sudo sed -i \
+    -e "s|^command = \"$SPLASH_DIR/greeter|command = \"$LIB_DIR/greeter|" \
+    -e "s|^command = \"$SPLASH_DIR/login-session\"|command = \"$LIB_DIR/plasma-session\"|" \
+    "$GREETD_CONF"
+  did "Logging in now starts Plasma"
+  if grep -q '^\[initial_session\]' "$GREETD_CONF"; then ok "Auto-login kept, and it starts Plasma"; fi
+}
+
+# SDDM (older Omarchy): turn off auto-login and show a session menu.
+setup_sddm() {
 if [[ ! -f /usr/local/share/wayland-sessions/omarchy.desktop && ! -f /usr/share/wayland-sessions/omarchy.desktop ]]; then
   warn "No omarchy.desktop session found. You may only see plain 'Hyprland' at login."
 fi
@@ -176,6 +249,13 @@ ${COMPOSITOR_LINES}
 EOF
 did "Auto-login off; pick Plasma (Wayland) or Omarchy at the login screen"
 if [[ -n "$COMPOSITOR_LINES" ]]; then did "Login screen runs on KWin (correct scaling in VMs)"; fi
+}
+
+step "3/7 Login screen"
+if [[ ! -f /usr/share/wayland-sessions/plasma.desktop ]] && (( ! DRY_RUN )); then
+  die "/usr/share/wayland-sessions/plasma.desktop is missing; the Plasma install didn't complete."
+fi
+"setup_$DM"
 
 # ---------- 4. kitty decorations and size (Plasma only) ----------
 step "4/7 Kitty window settings for Plasma"
@@ -263,11 +343,17 @@ fi
 
 # ---------- done ----------
 step "Done"
-cat <<'EOF'
+if [[ "$DM" == greetd ]]; then
+  echo "  Reboot, then log in as usual. This machine now goes to Plasma."
+else
+  cat <<'EOF'
   Reboot, then use the session menu at the bottom-left of the login screen:
     • Plasma (Wayland)  → KDE
     • Omarchy           → your normal Omarchy desktop
   (Don't pick plain "Hyprland" or "Hyprland (uwsm)"; they skip Omarchy's setup.)
+EOF
+fi
+cat <<'EOF'
 
   Don't start Plasma from a text console while Hyprland is running; it will crash.
   To undo everything:

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# omarchy-plasma uninstaller: restore Omarchy's auto-login and remove the config changes.
+# omarchy-plasma uninstaller: restore Omarchy's login screen and remove the config changes.
 #
 # Usage:
 #   ./uninstall.sh [--remove-packages] [--dry-run]
@@ -16,6 +16,9 @@ set -euo pipefail
 REMOVE_PKGS=0
 DRY_RUN=0
 SDDM_OVERRIDE="/etc/sddm.conf.d/zz-local.conf"
+GREETD_CONF="/etc/greetd/config.toml"
+SPLASH_DIR="/usr/share/omarchy/default/splash"
+LIB_DIR="/usr/local/lib/omarchy-plasma"
 KITTY_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/kitty"
 BTOP_CONF="${XDG_CONFIG_HOME:-$HOME/.config}/btop/btop.conf"
 # shellcheck disable=SC2016  # kitty expands this variable, not the shell
@@ -41,6 +44,19 @@ if { : < /dev/tty; } 2>/dev/null; then TTY_IN=/dev/tty; else TTY_IN=/dev/stdin; 
 (( EUID != 0 )) || { echo "Run as your normal user, not root." >&2; exit 1; }
 
 echo "==> Login screen"
+# Put greetd back on Omarchy's own login screen before removing the wrappers.
+if [[ -f "$GREETD_CONF" ]] && grep -qF "$LIB_DIR/" "$GREETD_CONF"; then
+  run sudo sed -i \
+    -e "s|^command = \"$LIB_DIR/greeter|command = \"$SPLASH_DIR/greeter|" \
+    -e "s|^command = \"$LIB_DIR/plasma-session\"|command = \"$SPLASH_DIR/login-session\"|" \
+    "$GREETD_CONF"
+  ok "greetd starts Omarchy again"
+fi
+if [[ -d "$LIB_DIR" ]]; then
+  run sudo rm -f "$LIB_DIR/greeter" "$LIB_DIR/plasma-session"
+  run sudo rmdir --ignore-fail-on-non-empty "$LIB_DIR"
+  ok "Removed $LIB_DIR"
+fi
 if [[ -f "$SDDM_OVERRIDE" ]]; then
   run sudo rm -f "$SDDM_OVERRIDE"
   ok "Removed $SDDM_OVERRIDE (Omarchy auto-login restored)"
